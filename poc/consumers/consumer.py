@@ -28,6 +28,13 @@ NAMES = {
 }
 
 
+feedback = None
+for base, dest in list(NAMES.items()):
+    for width in (10,60):
+        for field in ("min","max","sum","count","last"):
+            NAMES[f"{base}.rollup{width}.{field}"] = f"{dest}_rollup_{width}s_{field}"
+
+
 def attrs(obj):
     return {x["key"]:x["value"].get("stringValue") for x in obj.get("attributes", [])}
 
@@ -110,6 +117,8 @@ def deliver(kind, rows, send=post, sleep=time.sleep, depth=0):
     for attempt in range(4):
         start = time.monotonic()
         status = send(ROUTES[kind][1],body,headers)
+        if feedback is not None:
+            feedback.report(status)
         signal(kind,status=status,items=len(rows),attempt=attempt+1,
                latency_ms=round(1000*(time.monotonic()-start),2))
         if status in (200,204):
@@ -153,6 +162,9 @@ def handle(kind, client, msg, db, writer=deliver):
 
 
 def run(kind):
+    global feedback
+    from control import Writer
+    feedback=Writer(kind)
     db=sqlite3.connect("/data/rejects.db")
     client=Consumer({"bootstrap.servers":"kafka-bulk:9092","group.id":"lab-"+kind+"-v1",
                      "enable.auto.commit":False,"enable.auto.offset.store":False,
@@ -163,9 +175,12 @@ def run(kind):
         while True:
             msg=client.poll(1)
             if msg is None:
+                feedback.report()
                 continue
             if msg.error():
                 raise KafkaException(msg.error())
+            stamp=msg.timestamp()[1]
+            feedback.lag=max(0,time.time()-stamp/1000) if stamp>0 else 0
             handle(kind,client,msg,db)
     finally:
         client.close()

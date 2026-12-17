@@ -1,4 +1,4 @@
-# Bulk data only. Direct Kafka export until the admission gateway is built.
+# Bulk data only. All traffic passes through the admission gateway.
 receivers:
   otlp:
     protocols:
@@ -38,20 +38,14 @@ processors:
     send_batch_max_size: 200
 
 exporters:
-  kafka/bulk:
-    brokers: [kafka-bulk:9092]
-    metrics:
-      topic: metrics
-      encoding: otlp_json
-    logs:
-      topic: application-logs
-      encoding: otlp_json
-    producer:
-      required_acks: -1
-      allow_auto_topic_creation: false
+  otlphttp/gateway:
+    endpoint: http://ingestion-gateway:8080
+    encoding: json
+    compression: none
+    timeout: 8s
     sending_queue:
       enabled: true
-      num_consumers: 2
+      num_consumers: 1
       queue_size: 20
     retry_on_failure:
       enabled: true
@@ -64,8 +58,8 @@ service:
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, filter/metric_ids, batch]
-      exporters: [kafka/bulk]
+      exporters: [otlphttp/gateway]
     logs:
       receivers: [otlp]
       processors: [memory_limiter, transform/log_ids, batch]
-      exporters: [kafka/bulk]
+      exporters: [otlphttp/gateway]
