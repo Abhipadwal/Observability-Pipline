@@ -4,7 +4,7 @@
 
 If the metrics database stops accepting writes at 10:00 and checkout starts failing at 10:05, the on-call engineer should still get a page. The design makes that possible by evaluating critical rules on a separate stream before any sampling or database write. A dashboard may have gaps. A missing sample must never count as a healthy checkout.
 
-[Run the outage model](#reproduce-the-outage) · [Failure tests](#acceptance-tests) · [AI prompt record](AI-PROMPTS.md)
+[Run the outage model](#reproduce-the-outage) · [Failure tests](#acceptance-tests)
 
 ## Service contract
 
