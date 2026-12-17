@@ -1,0 +1,71 @@
+# Bulk data only. Direct Kafka export until the admission gateway is built.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 1
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 1048576
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 400
+    spike_limit_mib: 80
+
+  # Reject unsafe dimensions instead of collapsing independent counters.
+  filter/metric_ids:
+    error_mode: propagate
+    metrics:
+      datapoint:
+        - 'attributes["request.id"] != nil or attributes["user.id"] != nil'
+        - 'resource.attributes["request.id"] != nil or resource.attributes["user.id"] != nil'
+  transform/log_ids:
+    error_mode: propagate
+    log_statements:
+      - context: log
+        statements:
+          - delete_key(attributes, "request.id")
+          - delete_key(attributes, "user.id")
+          - delete_key(resource.attributes, "request.id")
+          - delete_key(resource.attributes, "user.id")
+
+  batch:
+    timeout: 1s
+    send_batch_size: 100
+    send_batch_max_size: 200
+
+exporters:
+  kafka/bulk:
+    brokers: [kafka-bulk:9092]
+    metrics:
+      topic: metrics
+      encoding: otlp_json
+    logs:
+      topic: application-logs
+      encoding: otlp_json
+    producer:
+      required_acks: -1
+      allow_auto_topic_creation: false
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 20
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 5s
+      max_elapsed_time: 30s
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/metric_ids, batch]
+      exporters: [kafka/bulk]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/log_ids, batch]
+      exporters: [kafka/bulk]

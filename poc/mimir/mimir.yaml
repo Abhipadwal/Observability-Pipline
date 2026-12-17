@@ -1,0 +1,54 @@
+# One local Mimir process. Only the bulk network and host loopback can reach it.
+target: all
+multitenancy_enabled: false
+usage_stats:
+  enabled: false
+server:
+  http_listen_port: 9009
+  log_level: info
+common:
+  storage:
+    backend: filesystem
+    filesystem:
+      dir: /data/objects
+blocks_storage:
+  storage_prefix: blocks
+  tsdb:
+    dir: /data/tsdb
+  bucket_store:
+    sync_dir: /data/sync
+ruler_storage:
+  storage_prefix: rules
+alertmanager_storage:
+  storage_prefix: alerts
+ruler:
+  rule_path: /data/ruler
+alertmanager:
+  data_dir: /data/alertmanager
+compactor:
+  data_dir: /data/compactor
+  sharding_ring:
+    kvstore:
+      store: inmemory
+distributor:
+  ring:
+    kvstore:
+      store: inmemory
+ingester:
+  ring:
+    kvstore:
+      store: inmemory
+    replication_factor: 1
+    final_sleep: 0s
+store_gateway:
+  sharding_ring:
+    kvstore:
+      store: inmemory
+    replication_factor: 1
+limits:
+  ingestion_rate: 2000
+  ingestion_burst_size: 4000
+  max_global_series_per_user: 10000
+  max_global_series_per_metric: 2000
+  max_label_names_per_series: 24
+  compactor_blocks_retention_period: 24h

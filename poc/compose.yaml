@@ -20,7 +20,139 @@ x-common: &broker
     timeout: 15s
     retries: 6
     start_period: 40s
+x-generator: &source
+  build: ./generator
+  profiles: [generate]
+  mem_limit: 256m
+  environment:
+    SCENARIO: "${SCENARIO:-normal}"
+    METRICS: "${METRICS:-100}"
+    LOGS: "${LOGS:-10}"
+    SECONDS: "${RUN_SECONDS:-60}"
+    START: "${BURST_START:-10}"
+    LENGTH: "${BURST_LENGTH:-20}"
+    FACTOR: "${SPIKE_FACTOR:-2}"
+x-writer: &writer
+  build:
+    context: .
+    dockerfile: consumers/Dockerfile
+  mem_limit: 256m
+  networks: [bulk]
+  profiles: [consume]
+  restart: "on-failure:5"
 services:
+  backpressure-controller:
+    build: ./pressure
+    command: ["control.py"]
+    networks: [bulk]
+    mem_limit: 128m
+    volumes: [feedback:/feedback]
+  ingestion-gateway:
+    build: ./pressure
+    command: ["gateway.py"]
+    networks: [bulk]
+    mem_limit: 256m
+    volumes: [feedback:/feedback]
+    depends_on:
+      kafka-bulk:
+        condition: service_healthy
+  alert-processor:
+    build: ./streams
+    profiles: [alerts]
+    networks: [critical]
+    mem_limit: 768m
+    depends_on:
+      kafka-critical:
+        condition: service_healthy
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    profiles: [alerts]
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager", "--cluster.listen-address="]
+    networks: [critical]
+    volumes:
+      - ./alerts/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+  local-pager:
+    build: ./alerts
+    profiles: [alerts]
+    command: ["receiver"]
+    networks: [critical]
+    volumes: [notifications:/data]
+    ports: ["127.0.0.1:8090:8090"]
+  dispatcher:
+    build: ./alerts
+    profiles: [alerts]
+    command: ["dispatcher"]
+    networks: [critical]
+    restart: "on-failure:5"
+    volumes: [notifications:/data]
+    depends_on:
+      kafka-critical:
+        condition: service_healthy
+      alertmanager:
+        condition: service_started
+  metrics-consumer:
+    <<: *writer
+    command: ["metrics"]
+    depends_on: [kafka-bulk, mimir]
+    volumes: [metrics-rejects:/data, feedback:/feedback]
+  logs-consumer:
+    <<: *writer
+    command: ["logs"]
+    depends_on: [kafka-bulk, loki]
+    volumes: [logs-rejects:/data, feedback:/feedback]
+  loki:
+    image: grafana/loki:3.5.8
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    mem_limit: 768m
+    environment:
+      GOMEMLIMIT: 560MiB
+    networks: [bulk]
+    ports:
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - ./loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/loki
+  mimir:
+    image: grafana/mimir:2.17.3
+    command: ["-config.file=/etc/mimir/mimir.yaml"]
+    mem_limit: 1g
+    environment:
+      GOMEMLIMIT: 768MiB
+    networks: [bulk]
+    ports:
+      - "127.0.0.1:9009:9009"
+    volumes:
+      - ./mimir/mimir.yaml:/etc/mimir/mimir.yaml:ro
+      - mimir-data:/data
+  telemetry-generator:
+    <<: *source
+    command: ["--role", "bulk", "--send"]
+    networks: [bulk]
+    depends_on:
+      otel-collector:
+        condition: service_started
+  critical-generator:
+    <<: *source
+    command: ["--role", "critical", "--send"]
+    networks: [critical]
+    volumes: [critical-outbox:/data]
+    depends_on:
+      kafka-critical:
+        condition: service_healthy
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.140.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    mem_limit: 512m
+    environment:
+      GOMEMLIMIT: 380MiB
+    networks: [bulk]
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - ./otel/otel-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    depends_on: [ingestion-gateway]
   kafka-bulk:
     <<: *broker
     environment:
@@ -45,3 +177,11 @@ networks:
 volumes:
   bulk-data: {}
   critical-data: {}
+  critical-outbox: {}
+  mimir-data: {}
+  loki-data: {}
+  metrics-rejects: {}
+  logs-rejects: {}
+  notifications: {}
+  feedback: {}
+  alertmanager-data: {}
