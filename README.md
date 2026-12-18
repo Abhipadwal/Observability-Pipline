@@ -1,144 +1,79 @@
-# Keeping P0 alerts live at 500,000 metric samples per second
+# Observability under backpressure
 
-**Challenge 3 · Architecture proposal · Abhijeet Padwal**
+**DevOps & Infrastructure Design Challenge 3 · Abhijeet Padwal**
 
-If the metrics database stops accepting writes at 10:00 and checkout starts failing at 10:05, the on-call engineer should still get a page. The design makes that possible by evaluating critical rules on a separate stream before any sampling or database write. A dashboard may have gaps. A missing sample must never count as a healthy checkout.
+[System design](ARCHITECTURE.md) · [Docker walkthrough](poc/README.md) · [Verification](VERIFICATION.md)
+If checkout starts failing while both telemetry databases are down, how does the on-call engineer find out?
 
-[Run the outage model](#reproduce-the-outage) · [Failure tests](#acceptance-tests)
+The source sends critical events and payment counts to a dedicated Kafka cluster. Kafka Streams evaluates the counts without querying a database. Meanwhile, a separate ingestion path reduces the volume of metrics and logs until storage recovers.
 
-## Service contract
+**Design target** — 500,000 metric samples/s plus an assumed 50,000 logs/s. The repository includes a single-host Docker proof of concept and a reproducible capacity model. Production throughput and paging latency require a load test.
 
-| Question | Design target |
-| --- | --- |
-| What arrives? | 500,000 metric samples/s **plus** 50,000 log records/s sustained. Allow 2× bulk input for 60 s. Count histogram samples by encoded bytes as well as records. |
-| What must survive? | Every valid P0 transition durably recorded by an enrolled source, plus the bounded inputs of every registered P0 rule. No intentional P0 shedding. |
-| What is the latency objective? | p99 under 30 s from a qualifying input window closing or an explicit event being recorded to notification provider acceptance, including during a 30 min bulk storage outage with a functioning P0 path. Human response is separate. |
-| What if paging fails? | Retain and retry for at least 24 h within the envelope below. Expect at-least-once transport and possible duplicate notifications. Latency objective suspended during total provider failure. |
-| What can degrade? | P1 operational history, then dashboard resolution and diagnostics according to the policy below. Report every reduction by reason and class. |
-
-Assume one region, three availability zones, one zone failure at a time, and independent notification connectivity. No finite buffer can cover unbounded outages. Region destruction, simultaneous loss of the only local journal and its source before replication, and faults that prevent instrumentation from emitting data are outside the guarantee.
-
-## Architecture
+## How the lab works
 
 ```mermaid
 flowchart TD
-  S["Instrumented workloads and probes"] --> C["Dedicated P0 exporter and disk journal"]
-  S --> B["Bulk OTLP agents"]
-  C --> G["Authenticated P0 gateways"]
-  G --> K["P0 Kafka across three zones"]
-  K --> R["Stateful rules and direct alerts"]
-  R --> O["Replicated alert outbox"]
-  O --> D["Dispatchers"]
-  D --> P["Primary and fallback pagers"]
-  B --> A["Quota and schema checks"]
-  A --> F["Sampling and rollups"]
-  F --> Q["Bulk Kafka"]
-  Q --> M["Metric writers to Mimir"]
-  Q --> L["Log writers to Loki"]
-  Q -.-> H["Pressure controller"]
-  M -.-> H
-  L -.-> H
-  H -.-> F
-  W["External watchdog"] -.-> P
+  subgraph critical["P0 alerts"]
+    S["Critical source and SQLite journal"] --> K["Critical Kafka"]
+    K --> R["Kafka Streams rules"]
+    R --> T["Notification topic"]
+    T --> D["Dispatcher and SQLite ledger"]
+    D --> A["Alertmanager"]
+    A --> P["Local webhook receipt"]
+  end
+  subgraph bulk["Bulk telemetry"]
+    B["Metrics and logs"] --> C["OpenTelemetry Collector"]
+    C --> G["Ingestion gateway"]
+    G --> Q["Bulk Kafka"]
+    Q --> M["Metrics writer"] --> X["Mimir"]
+    Q --> L["Log writer"] --> Y["Loki"]
+    M -. Feedback .-> H["Pressure controller"]
+    L -. Feedback .-> H
+    X -. Readiness .-> H
+    Y -. Readiness .-> H
+    H --> G
+  end
 ```
 
-Use Kubernetes with separate node pools, service identities, load balancers, network budgets, disks and Kafka clusters for critical and bulk traffic. Spread replicas by zone. Keep P0 capacity reserved on non-preemptible nodes. A second topic on the same saturated broker would still compete for disk and network. The cost of a small independent cluster buys a predictable failure boundary.
-
-The gateways, pressure controller and alert outbox protocol are proposed application components. Standard collectors handle bulk transport. An external watchdog expects a synthetic event to traverse the critical path and reach an independent receiver every 30 s. Two missed receipts trigger a separate escalation. It must work with the dashboard and both bulk stores offline.
-
-## How a checkout failure becomes a page
-
-1. **Define the signal at the source.** A versioned rule registry binds workload identity to allowed event types, dimensions, rates and owners. For checkout, emit 10 s delta counts of attempts and failures by service and region, including zero buckets. An approved fatal log also produces a compact event before log filtering. Never infer P0 solely from a sampled log. Reject unknown rules at deployment. Client-supplied severity alone grants no priority.
-2. **Persist before sending.** The critical exporter assigns a stable source ID, boot epoch and monotonic sequence, then appends and syncs a checksummed local journal on persistent storage. Use dedicated workers and a separate endpoint. Delete only contiguous acknowledged entries. Retry ambiguous sends with the original IDs and jitter. Enforce a 1 KB encoded critical record maximum through the schema. Leave verbose evidence on the bulk path.
-3. **Acknowledge replication.** Gateways authenticate with mTLS, validate against a cached signed registry and produce keyed by tenant, rule and scope. Use replication factor 3 across zones, minimum 2 in-sync replicas, all-replica acknowledgements, idempotent producers and disabled unclean leader election. Return success only after the replicated write. With fewer than two replicas, pause acknowledgements and spool at sources. A lost acknowledgement can duplicate an event.
-4. **Evaluate independently.** A Kafka Streams application uses transactional state changes, input offsets and output together. Deduplicate source sequences before counting, retain a bounded gap bitmap and request replay on gaps. Partition by rule scope, with fixed partial aggregates for hot scopes. Direct events bypass window waits. For checkout, fire when failures exceed 5% of at least 100 attempts in a rolling minute, checked every 10 s with 5 s lateness allowance. Keep recent event-time buckets and recompute on late data. A missing expected source emits a coverage incident and blocks automatic resolution. Replay from retained offsets for older gaps. Resolve after three complete healthy evaluations.
-5. **Deliver and reconcile.** Write transitions to a separate replicated Kafka topic in the critical cluster. A dispatcher persists pending transitions in a replicated state store before committing consumption, then schedules retries per incident in order. Use a stable incident key plus transition sequence for provider idempotency. Persist provider receipts before removing pending entries. Fail over on timeout after 5 s. A crash after external acceptance can cause a repeat. Group repeated firings but preserve every transition, including a resolution during an outage. Never let one failed tenant block another.
-
-Budget the 30 s target as 5 s lateness, 3 s transport, 4 s evaluation, 3 s dispatch queue, 10 s provider attempts and 5 s margin. Measure end to end. The one-minute rule window precedes this budget.
-
-## Controlling bulk traffic
-
-Agents batch up to 256 KiB or 200 ms. Gateways derive tenant from identity, cap decoded requests at 1 MiB, allow at most 24 labels per series and reject oversize fields before building indexes. Account for bytes, samples, active series and new series/s separately. Hash tenant and series to stable owners. Enforce both per-tenant and process-wide limits.
-
-For a starting tenant tier allow 100,000 active series with 15 min idle expiry and 500 new series/s. Preallocate bounded maps. Refuse excess new keys while continuing existing keys. Route templates replace raw URLs at instrumentation. Keep request IDs in redacted log bodies rather than index labels. Never merge unrelated cumulative counters by deleting labels. Bound log streams by service, region and severity. Use weighted fair queues so one tenant cannot exhaust all writer slots.
-
-### Feedback loop
-
-Every 5 s, independently for logs and metrics, take the worst of broker disk use, oldest undelivered age, writer rejection rate and local memory. Use the worst shard for the affected route. Publish a versioned policy with a 15 s lease. Gateways enforce stricter local limits immediately. A stale lease forces at least Red. Falling behind must reduce admitted bytes even if the controller fails.
-
-| State | Enter on any condition | P1 operational data | P2 dashboard data | P3 diagnostics |
-| --- | --- | --- | --- | --- |
-| Green | All healthy | Full | Full | Full |
-| Amber | Disk ≥60%, lag ≥30 s, rejects ≥1% or memory ≥65% | Full | 10 s rollups, sample 50% of logs | Keep 10% |
-| Red | Disk ≥75%, lag ≥120 s, rejects ≥5% or memory ≥75% | Full within quota | 60 s rollups, sample 10% of logs | Drop |
-| Emergency | Disk ≥85%, lag ≥300 s, no progress for 15 s with backlog, or memory ≥85% | Keep within residual budget | Drop | Drop |
-
-Escalate on the first qualifying observation. Measure rejection fractions over 30 s. On recovery require disk below 55%, lag below 15 s, rejects below 0.5%, memory below 60% and successful writes for 120 continuous seconds. Relax one level per 120 healthy seconds. At 90% disk or a full local queue, stop bulk admission even for P1. Reserve remaining space for in-flight data and segment cleanup. Track intentional loss with bounded counters and expose coverage gaps to queries.
-
-For gauges preserve count, sum, minimum, maximum and last with timestamp. Convert counters to reset-aware deltas per source before summing. Merge compatible histogram buckets before computing quantiles. Emit rollups under distinct names with resolution metadata. Hash log event IDs for repeatable sampling and attach the inclusion probability. Rollups can save almost nothing for one-off series. Enforce hard byte ceilings after aggregation and evict low-priority windows first.
-
-Bulk Kafka has separate log and metric topics. Commit writer offsets after sink acceptance, preserve series order and tolerate replay duplicates. Pause partitions on throttling, respect retry delays and use bounded exponential backoff with jitter. Quarantine malformed records in a capped store. Report deliberate OTLP partial rejections separately from retryable whole-request failures. Cap agent retry time and disk use to prevent replay storms. Kafka retention can delete unread data, so monitor oldest offsets and rotate closed segments independently of consumer progress.
-
-## Capacity and failure boundaries
-
-All figures are sizing assumptions in decimal units unless marked MiB. Validate with representative payloads before rollout. No compression credit.
-
-| Resource | Calculation | Starting allocation |
+| Priority | Example | Behaviour during storage failure |
 | --- | --- | --- |
-| Bulk ingress | 500k × 100 B + 50k × 600 B = 80 MB/s, or 6.912 TB/day | 160 MB/s peak. Size for both records and bytes. |
-| Bulk gateways | Assume a tested target of 50k records/s and 8 MB/s per pod. Need max(1.1M/50k, 160/8) = 22 surviving pods. | 36 pods, 12 per zone. Losing one zone leaves 24. Scale on queue age and CPU only when downstream has capacity. |
-| Bulk brokers | 80 × 3 = 240 MB/s replicated payload sustained, 480 MB/s peak. Start with 96 metric and 48 log partitions. | 12 brokers × 1 TB. Test 60 MB/s per surviving broker plus reads, protocol overhead, skew and repair. |
-| Bulk retention | 2 h × 80 MB/s × 3 = 1.728 TB physical before overhead. | Limit outstanding unconsumed bytes to 400 GB logical, separately from physical disk checks. Stop at 360 GB outstanding or 90% physical, whichever comes first. |
-| Critical ingress | Up to 1,000 compact inputs/s × 1 KB = 1 MB/s, including direct events. Up to 100 transitions/s at 1 KB each. | 24 h source journals need 86.4 GB aggregate plus margin. Allocate twice each source's contracted 24 h bytes on dedicated volumes. |
-| Critical brokers | 48 h × 1.1 MB/s × 3 = 570.24 GB before state, receipts and overhead. | 3 brokers × 1 TB, one per zone. Reserve separate storage for state and changelogs. Pending alerts stay in durable state until receipt. Test state restoration with 8.64 million pending transitions. |
+| P0 | Gateway failure or payment error rate above 5% | Continue evaluating and dispatching through the critical network |
+| P1 | Packet loss, response time, error logs | Limit to 32 KiB/s per route in Emergency, subject to hard stops |
+| P2 | CPU and memory gauges | Aggregate over 10 or 60 seconds, then drop in Emergency |
+| P3 | Debug messages | Keep about 10% in Amber and drop from Red onward |
 
-The 400 GB model limit tracks unread bytes. Apply the same percentage triggers to that limit and physical disk independently. At normal throughput a two-hour retention horizon exceeds 400 GB of arrivals. Under prolonged throttling, unread age can still exceed retention. Count expired offsets as bulk loss. Rebalance hot partitions and cap individual keys before adding brokers. For a full day of paging failure, clearing 8.64 million transitions at 200/s with 100/s still arriving takes another day. Negotiate provider quotas and test incident grouping before promising recovery times.
+The critical path has its own broker, processes and volume. Both paths still share the host. A local receipt confirms delivery to the demo webhook only.
 
-### Memory is a fixed budget
+## Review in five minutes
 
-For each 2 GiB bulk gateway, budget 128 MiB for 64 concurrent decodes with 2 MiB workspace each, 256 MiB for queued batches, 256 MiB for series and rollup state, 128 MiB for outbound requests and retries, and 512 MiB for runtime, TLS and other overhead. Total 1,280 MiB leaves 768 MiB headroom. These estimates require heap and RSS profiling.
+1. Read the [design contract and sizing assumptions](ARCHITECTURE.md#service-contract).
+2. Run the two commands below from the repository root. They require Python 3.10+ and make no service connections.
+3. Inspect the [admission policy](poc/pressure/control.py), [gateway](poc/pressure/gateway.py), [checkout rule](poc/streams/src/main/java/Checkout.java) and [delivery ledger](poc/alerts/notify.py).
+4. For live evidence, follow the [Docker walkthrough](poc/README.md). It includes a baseline, a two-store outage, receipt checks and recovery.
 
-Acquire byte credits before decompression, stream with a decoded-size cap, and reject when credits run out. Bound workers, timers, map entries and socket buffers. Charge retries against the original budget. At 85% RSS refuse new bulk work and drain. Keep liveness checks independent of downstream health. Apply equivalent bounds to writers and rule processors, with critical consumers pausing and replaying from disk instead of discarding. No unlimited retry queues or per-request metric labels.
+```bash
+python3 model.py
+python3 poc/generator/generator.py --scenario failure --start 0 --length 60 --seconds 120
+```
 
-## Reproduce the outage
+## What the checks show
 
-Run `python3 model.py` from the repo root using Python 3. No packages required. The [model](model.py) tracks FIFO age, unread bytes, service rate and policy changes each second. It checks byte conservation and the admission ceiling. Assume post-policy rates of 80, 40, 16 and 8 MB/s from Green through Emergency. These are example workload mixes, not guaranteed sampling ratios. The model omits retention expiry, physical segments, memory, network delays and P0 delivery.
+| Evidence | Result | Scope |
+| --- | --- | --- |
+| [Outage model](model.py) | 15.48 GB peak unread versus 144 GB without reduction, 139 s to drain | 30-minute outage, assumed rates, decimal GB |
+| [Rule replay](poc/checks/test_path.py) | Gateway firing, failure-rate firing, failure-rate resolved | Kafka test driver, SQLite and simulated webhook |
+| [Verification report](VERIFICATION.md) | Python suites, Java rules and configuration checks passed | Offline checks with reproduction steps |
+| [Production acceptance plan](ARCHITECTURE.md#acceptance-tests) | Requires staging infrastructure | Sustained throughput, failover, p99 latency and memory safety |
 
-| Scenario | Peak unread | Drain after recovery | Interpretation |
-| --- | ---: | ---: | --- |
-| Storage down 30 min, then 120 MB/s | 15.48 GB | 139 s | 15 s × 80 + 1,785 s × 8 = 15,480 MB. Net drain is 112 MB/s. |
-| Same outage with 2× arrivals for first minute | 16.68 GB | 149 s | Emergency still caps admission at 8 MB/s after second 15. |
-| Recovery at only 8 MB/s | 15.48 GB | Never at this rate | All capacity goes to current P1. Add writers only if the sink has spare capacity, otherwise expand the sink or tighten admission. |
-| Outage lasting 48,000 s, expiry disabled in model | 360 GB | No recovery simulated | Synthetic bound check. Real expiry can remove history earlier. |
+## Repository guide
 
-Without protection the baseline outage would accumulate 144 GB. During the outage 128.52 GB of raw traffic is omitted or reduced. Gradual recovery costs another 31.056 GB, for **159.576 GB** reduced over the complete run. The policy returns to Green at second 2,298, well after the queue empties. This is the explicit cost of avoiding a second overload.
-
-## Acceptance tests
-
-These are proposed staging tests. Only the arithmetic model has been run. Use an independent event ledger and a recording pager endpoint. Compare unique transition IDs and occurrence times, including duplicate attempts, after replay.
-
-| Fault injection | Pass condition |
+| Path | Responsibility |
 | --- | --- |
-| Sustain target load for 1 h, then double for 60 s with a zone offline | Surviving gateways handle the input envelope, no OOM kills, P0 p99 under 30 s. Measure per-shard skew and RSS. |
-| Block both stores for 30 min. Inject a checkout violation and direct fatal events. | Emergency within 20 s, all expected critical IDs received, no false resolves, reduced bulk volume accounted for. |
-| Send millions of distinct request IDs from one tenant | Fixed map bounds hold, offending tenant records rejections, control tenant retains its allocation. |
-| Stop two critical brokers, then restore quorum | No premature source ACK. Replay produces all expected transitions once deduplicated. Verify late windows and missing-source incidents. |
-| Disable both pagers for 24 h and crash a dispatcher after provider acceptance | Pending state survives restart. No missing IDs after drain. Duplicate attempts grouped by incident. |
-| Kill the controller and throttle a single log writer | Lease expires into Red, local limits still work, metric writers stay independent. |
-| Drop a synthetic heartbeat and break dashboard access | External watchdog escalates after two missed receipts using its independent route. |
+| [Compose](poc/compose.yaml) and [topics](poc/kafka/topics.sh) | 13 long-running services, two finite generators and five application topics |
+| [Generator](poc/generator/) and [Collector](poc/otel/) | Synthetic scenarios, OTLP filtering and batching |
+| [Pressure control](poc/pressure/) and [consumers](poc/consumers/) | Admission, rollups, delivery, offset management and feedback |
+| [Mimir](poc/mimir/) and [Loki](poc/loki/) | Storage settings and live query probes |
+| [Streams](poc/streams/) and [alerts](poc/alerts/) | Window evaluation, notification retries and receipts |
+| [Checks](poc/checks/) | Cross-component tests and offline setup |
 
-Roll out in shadow mode, compare rule results against unsampled fixtures, then enable one tenant at a time. Watch journal time remaining, replication health, oldest pending page, end-to-end canary delay, queue age, rejected bytes by reason and resident memory. Escalate when a critical journal has under six hours left. Restore quorum or expand disk before exhaustion. At exhaustion block critical appends and raise an explicit source error. Never acknowledge a record that was not saved.
-
-Rollback pins the last signed rule and policy versions while retaining hard resource limits. Drain old rule versions through a recorded offset boundary before switching ownership. A rule change must not turn a replay into a new incident.
-
-## Why these choices?
-
-- **Database queries for P0** would make detection unavailable precisely when writes stall. Streaming rules cost more to operate and require careful replay semantics.
-- **One large queue** would buy time but leave all traffic fighting for the same disk. Physical separation keeps the P0 guarantee measurable.
-- **Sampling everything uniformly** could erase the only evidence of a critical failure. Explicit source rules require maintenance but make the protected set auditable.
-
-### Technical references
-
-- [Apache Kafka topic configuration](https://kafka.apache.org/41/configuration/topic-configs/) covers minimum in-sync replicas, retention and leader election.
-- [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) defines partial success and retry behavior.
-- [Prometheus naming practices](https://prometheus.io/docs/practices/naming/) explains the series cost of unbounded label values.
+**Operational limits.** Long storage outages can exhaust writer restarts. Kafka retention, local disk and the SQLite ledgers are finite. The lab uses a single replica per broker and a trusted demo source. Keep it local. The [production design](ARCHITECTURE.md) covers replication, tenant isolation and independent monitoring.
