@@ -1,8 +1,8 @@
-# Steps 7–9 · Implementation and offline tests
+# Pressure control, rules and delivery tests
 
 This is a local proof of concept. The root design describes the larger system. No workload is deployed by running the tests below.
 
-## 7 · Reduce bulk traffic
+## Reduce bulk traffic
 
 [Control loop](../pressure/control.py) · [Gateway](../pressure/gateway.py) · [Collector](../otel/otel-config.yaml)
 
@@ -22,7 +22,7 @@ The Collector posts OTLP JSON to the gateway. There is no parallel Kafka exporte
 - Each of at most 1,000 in-memory gauge windows keeps min, max, sum, count and last. The writer stores these under distinct names such as host_cpu_utilization_percent_rollup_10s_max. Different resolutions must be queried separately. Tiny windows can expand data volume. Pending rollups can be lost on restart or Kafka failure. The PoC does not reconcile late windows.
 - The P0 route is physically on the same laptop but uses separate processes, network and Kafka volume. It bypasses the Collector and this policy.
 
-## 8 · Evaluate the critical stream
+## Evaluate the critical stream
 
 [Java topology](../streams/src/main/java/Checkout.java) · [Topology checks](../streams/src/test/java/RuleChecks.java)
 
@@ -33,7 +33,7 @@ The checkout source writes critical-events and critical-inputs. Both topics use 
 3. Three healthy full windows emit a recovery. A gap or incomplete final bucket emits a coverage event and resets the window. Older sequences are ignored. State is per generator run. A new run needs a new full minute.
 4. Each transition has a stable ID on alert-notifications. Malformed input stops processing for investigation. The small lab retains per-run keys. It has no timeout for a completely silent source, state expiration or late-window recomputation.
 
-## 9 · Deliver and record a local receipt
+## Deliver and record a local receipt
 
 [Dispatcher and receiver](../alerts/notify.py) · [Alertmanager routes](../alerts/alertmanager.yml)
 
@@ -41,24 +41,24 @@ The dispatcher persists each Kafka event to a shared SQLite database before comm
 
 An HTTP acceptance is not a delivery receipt. Only the local webhook can mark delivery. Retries reuse the same ID. Failed submissions back off to 30 seconds. Accepted submissions without receipts refresh every 30 seconds. The dispatcher preserves order per application and rule. The ledger retains receipts for 48 hours and caps stored entries at 10,000. At capacity intake stops, pending retries continue and Kafka retention becomes the limit. The lab assumes a single dispatcher and receiver on one Docker host.
 
-Only the local webhook is configured. No email, SMS or third-party pager is contacted. After a future deployment GET http://127.0.0.1:8090/receipts shows pending count and the latest 20 IDs with Unix receipt times.
+Only the local webhook is configured. No email, SMS or third-party pager is contacted. In the running lab, GET http://127.0.0.1:8090/receipts shows pending count and the latest 20 IDs with Unix receipt times.
 
 ## Reproduce the checks without starting services
 
-Use Python 3.12, JDK 21 and Maven. Run from poc. Dependencies may need downloading on first use.
+Use Python 3.12, JDK 21 and Maven. Run the following block in a subshell if you want the shell to remain open when a test fails. Run from poc. Dependencies may need downloading on first use.
 
 ```bash
 python3 -m venv /tmp/telemetry-check
-/tmp/telemetry-check/bin/python -m pip install -r consumers/requirements.txt opentelemetry-proto==1.38.0
+/tmp/telemetry-check/bin/python -m pip install -r consumers/requirements.txt -r checks/requirements.txt opentelemetry-proto==1.38.0
 mvn -f streams/pom.xml -B test-compile dependency:copy-dependencies
 export REPLAY_CP="streams/target/classes:streams/target/test-classes:streams/target/dependency/*"
 java -cp "$REPLAY_CP" RuleChecks
 for folder in generator consumers mimir loki checks; do
   /tmp/telemetry-check/bin/python -B -m unittest discover -s "$folder" || exit 1
 done
-docker compose --profile '*' config --quiet
+
 ```
 
-The offline replay sends 120 simulated seconds through the Step 3 generator and Kafka's TopologyTestDriver. It uses the real SQLite outbox and simulated Alertmanager callbacks. Expect gateway firing, failure-rate firing and failure-rate resolution. Omitting REPLAY_CP skips this Java bridge test.
+The offline replay sends 120 simulated seconds through the checkout generator and Kafka's TopologyTestDriver. It uses the real SQLite outbox and simulated Alertmanager callbacks. Expect gateway firing, failure-rate firing and failure-rate resolution. Omitting REPLAY_CP skips this Java bridge test.
 
-For future integration the Compose profiles are consume, alerts and generate. Create topics first, start the consumers and alerts profile with the controller and Collector, wait for Green, then run the generator with SCENARIO=failure, BURST_START=0, BURST_LENGTH=60 and RUN_SECONDS=120. The default 20-second event within one minute produces only 3.33% overall. Profile startup, container networking and actual delivery still require Step 11.
+For live verification, follow the [outage walkthrough](../README.md).

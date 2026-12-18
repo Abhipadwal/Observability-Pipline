@@ -14,7 +14,7 @@ def examples():
     def gauge(name, attributes):
         point = {"timeUnixNano":stamp,"attributes":attributes,"asDouble":72.5}
         return {"name":name,"gauge":{"dataPoints":[point]}}
-    metrics = [gauge("demo.cpu.percent",[attribute("host.name","demo-1")]),
+    metrics = [gauge("host.cpu.utilization",[attribute("host.name","server-0000")]),
                gauge("demo.rejected",[bad])]
     record = {"timeUnixNano":stamp,"severityText":"INFO","attributes":[bad],
               "body":{"stringValue":"Checkout demo received"}}

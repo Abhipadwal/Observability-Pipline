@@ -1,0 +1,7 @@
+
+__pycache__/
+*.pyc
+poc/streams/target/
+.DS_Store
+.venv/
+.env

@@ -1,6 +1,6 @@
 # Verification and open risks
 
-**18 December 2026** · [Reviewed source 00efba8](https://github.com/Abhipadwal/Observability-Pipline/tree/00efba8cd1a309e97e3653126c20d51eb87dcfb6) · [Run locally](poc/README.md)
+**18 December 2026** · [Reviewed source f317ec3](https://github.com/Abhipadwal/Observability-Pipline/tree/f317ec33004a7d135dd4b32127fcb13534f19a7d) · [Run locally](poc/README.md)
 
 ## Results from the offline review
 

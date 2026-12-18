@@ -45,3 +45,13 @@ class Wiring(unittest.TestCase):
             self.assertEqual(data["age"],3)
             self.assertEqual(data["rejects"],0)
             self.assertTrue(data["at"]>=data["last"])
+
+    def test_sample_contains_one_supported_green_gauge(self):
+        import runpy
+        import gateway
+        payload = runpy.run_path(str(ROOT / "otel/sample.py"))["examples"]()["metrics"]
+        seen, rows = gateway.Gate().apply("metrics", payload, 0, 100)
+        self.assertEqual((seen, len(rows)), (2, 1))
+        self.assertEqual(rows[0]["name"], "host.cpu.utilization")
+        self.assertEqual(rows[0]["gauge"]["dataPoints"][0]["attributes"][0]["value"]["stringValue"],
+                         "server-0000")

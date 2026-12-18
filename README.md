@@ -2,6 +2,7 @@
 
 **DevOps & Infrastructure Design Challenge 3 · Abhijeet Padwal**
 
+
 [System design](ARCHITECTURE.md) · [Docker walkthrough](poc/README.md) · [Verification](VERIFICATION.md)
 If checkout starts failing while both telemetry databases are down, how does the on-call engineer find out?
 
