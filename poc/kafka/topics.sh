@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 mode=${1:-plan}
 case "$mode" in plan|create|check) ;; *) echo 'Use plan, create or check' >&2; exit 2;; esac
 kafka() {
-  docker compose exec -T "$broker" /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$broker:9092" "$@"
+  docker compose exec -T --interactive=false "$broker" /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$broker:9092" "$@"
 }
 while read -r broker topic partitions retention; do
   printf '%s  %s  partitions=%s  retention.ms=%s\n' "$broker" "$topic" "$partitions" "$retention"
